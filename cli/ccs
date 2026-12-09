@@ -1,0 +1,543 @@
+#!/usr/bin/env bash
+# ccs — Claude Code account switcher (plus Codex and Grok accounts)
+#
+# Each account lives in its own Claude Code config dir (CLAUDE_CONFIG_DIR), so
+# each has its own login (Keychain entry on macOS, .credentials.json on Linux).
+# Settings, CLAUDE.md, commands, agents, skills, plugins, hooks and session
+# history are symlinked back to ~/.claude so every account behaves the same,
+# and `claude --continue` / `--resume` work across accounts.
+#
+# Profile "default" is your normal ~/.claude (no CLAUDE_CONFIG_DIR set).
+
+set -euo pipefail
+
+CCS_VERSION="2.0.0"
+LIB_DIR="${CCS_LIB_DIR:-$HOME/.local/lib/ccs}"
+CCS_HOME="${CCS_HOME:-$HOME/.claude-profiles}"
+BASE_DIR="${CCS_BASE_DIR:-$HOME/.claude}"   # the shared/default config dir
+BASE_JSON="$HOME/.claude.json"              # default profile's state file
+ACTIVE_FILE="$CCS_HOME/.active"
+
+# Items shared from ~/.claude into every profile. Override with CCS_SHARED
+# (space separated). Directories are created in ~/.claude if missing so the
+# link always points somewhere real.
+SHARED_DIRS_DEFAULT="commands agents skills plugins hooks output-styles projects todos plans file-history"
+SHARED_FILES_DEFAULT="settings.json settings.local.json CLAUDE.md keybindings.json history.jsonl"
+SHARED_DIRS="${CCS_SHARED_DIRS:-$SHARED_DIRS_DEFAULT}"
+SHARED_FILES="${CCS_SHARED_FILES:-$SHARED_FILES_DEFAULT}"
+
+# ---------------------------------------------------------------- helpers ---
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  B=$'\033[1m'; D=$'\033[2m'; G=$'\033[32m'; Y=$'\033[33m'; R=$'\033[31m'; C=$'\033[36m'; N=$'\033[0m'
+else
+  B=; D=; G=; Y=; R=; C=; N=
+fi
+die()  { printf '%sccs:%s %s\n' "$R" "$N" "$*" >&2; exit 1; }
+warn() { printf '%sccs:%s %s\n' "$Y" "$N" "$*" >&2; }
+info() { printf '%s\n' "$*" >&2; }
+
+valid_name() {
+  case "$1" in
+    ""|default|.*|*/*|*" "*) return 1 ;;
+  esac
+  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9._-]+$'
+}
+
+is_agent() {  # codex / grok account ids are handled by ccs_agents.py
+  case "${1:-}" in codex|grok|codex:*|grok:*) return 0 ;; esac
+  return 1
+}
+
+agents() { python3 -I "$LIB_DIR/ccs_agents.py" "$@"; }
+
+profile_dir() {  # name -> config dir ("" for default)
+  if [ "$1" = "default" ]; then printf ''; else printf '%s' "$CCS_HOME/$1"; fi
+}
+
+profile_exists() {
+  [ "$1" = "default" ] || [ -d "$CCS_HOME/$1" ]
+}
+
+state_json() {  # name -> path of that profile's .claude.json
+  if [ "$1" = "default" ]; then printf '%s' "$BASE_JSON"; else printf '%s' "$CCS_HOME/$1/.claude.json"; fi
+}
+
+profiles() {  # all profile names, default first
+  echo default
+  [ -d "$CCS_HOME" ] || return 0
+  local d
+  for d in "$CCS_HOME"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; basename "$d"
+  done | LC_ALL=C sort
+}
+
+active() {
+  local p="${CCS_PROFILE:-}"
+  if [ -z "$p" ] && [ -f "$ACTIVE_FILE" ]; then p="$(head -n1 "$ACTIVE_FILE" 2>/dev/null || true)"; fi
+  [ -n "$p" ] || p=default
+  if ! profile_exists "$p"; then p=default; fi
+  printf '%s' "$p"
+}
+
+set_active() {
+  mkdir -p "$CCS_HOME"
+  chmod 700 "$CCS_HOME"
+  printf '%s\n' "$1" > "$ACTIVE_FILE"
+}
+
+json_field() {  # file key -> first string value of "key" (no jq needed)
+  [ -f "$1" ] || return 0
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg k "$2" '.oauthAccount[$k] // empty' "$1" 2>/dev/null || true
+  else
+    grep -o "\"$2\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" "$1" 2>/dev/null | head -n1 | sed 's/.*:[[:space:]]*"\(.*\)"/\1/' || true
+  fi
+}
+
+account_label() {  # name -> "email (org)" or "not logged in"
+  local f email org expected=""
+  f="$(state_json "$1")"
+  email="$(json_field "$f" emailAddress)"
+  org="$(json_field "$f" organizationName)"
+  if [ -z "$email" ]; then printf '%snot logged in%s' "$D" "$N"; return; fi
+  if [ "$1" != "default" ] && [ -f "$CCS_HOME/$1/.expected-email" ]; then
+    expected="$(head -n1 "$CCS_HOME/$1/.expected-email")"
+    if [ -n "$expected" ] && [ "$email" != "$expected" ]; then
+      printf '%swrong account: %s (sign in as %s)%s' "$Y" "$email" "$expected" "$N"; return
+    fi
+  fi
+  if [ -n "$org" ]; then printf '%s %s(%s)%s' "$email" "$D" "$org" "$N"; else printf '%s' "$email"; fi
+}
+
+is_logged_in() {
+  local email expected=""
+  email="$(json_field "$(state_json "$1")" emailAddress)"
+  [ -n "$email" ] || return 1
+  if [ "$1" != "default" ] && [ -f "$CCS_HOME/$1/.expected-email" ]; then
+    expected="$(head -n1 "$CCS_HOME/$1/.expected-email")"
+  fi
+  [ -z "$expected" ] || [ "$email" = "$expected" ]
+}
+
+# Link shared items from ~/.claude into a profile dir. Safe to re-run.
+link_profile() {
+  local name="$1" dir item src dst
+  dir="$(profile_dir "$name")"
+  [ -n "$dir" ] || return 0
+  mkdir -p "$dir" "$BASE_DIR"
+  chmod 700 "$dir"
+  if [ ! -f "$dir/.claude.json" ]; then printf '{"hasCompletedOnboarding":true}\n' > "$dir/.claude.json"; chmod 600 "$dir/.claude.json"; fi
+  for item in $SHARED_DIRS; do
+    src="$BASE_DIR/$item"; dst="$dir/$item"
+    mkdir -p "$src"
+    relink "$src" "$dst"
+  done
+  for item in $SHARED_FILES; do
+    src="$BASE_DIR/$item"; dst="$dir/$item"
+    if [ ! -e "$src" ]; then
+      # Create an empty target so writes through the link land in ~/.claude.
+      case "$item" in *.json) printf '{}\n' > "$src" ;; *) : > "$src" ;; esac
+    fi
+    relink "$src" "$dst"
+  done
+}
+
+relink() {  # src dst — ensure dst is a symlink to src
+  local src="$1" dst="$2" bak
+  if [ -L "$dst" ]; then
+    [ "$(readlink "$dst")" = "$src" ] && return 0
+    rm -f "$dst"
+  elif [ -e "$dst" ]; then
+    # A real file/dir appeared (e.g. a tool replaced the link). Keep it aside.
+    bak="$dst.ccs-backup.$(date +%Y%m%d%H%M%S)"
+    mv "$dst" "$bak"
+    warn "$(basename "$(dirname "$dst")"): '$(basename "$dst")' was not shared; moved to $(basename "$bak") and re-linked"
+  fi
+  ln -s "$src" "$dst"
+}
+
+sync_all() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -I "$LIB_DIR/ccs_sync.py" "$@"
+  elif command -v jq >/dev/null 2>&1; then
+    warn "python3 missing: using union-only MCP configuration sync (no deletions or OAuth sync)"
+    local p merged tmp
+    merged="$(mktemp "$CCS_HOME/.union.XXXXXX")"
+    printf '{}\n' > "$merged"
+    for p in $(profiles); do
+      [ -f "$(state_json "$p")" ] || continue
+      tmp="$(mktemp "$CCS_HOME/.union.XXXXXX")"
+      jq -s -f "$LIB_DIR/ccs_union.jq" "$merged" "$(state_json "$p")" > "$tmp" || { rm -f "$tmp" "$merged"; return 1; }
+      mv "$tmp" "$merged"
+    done
+    for p in $(profiles); do
+      [ -f "$(state_json "$p")" ] || printf '{}\n' > "$(state_json "$p")"
+      tmp="$(mktemp "$CCS_HOME/.union.XXXXXX")"
+      jq -s -f "$LIB_DIR/ccs_apply_union.jq" "$(state_json "$p")" "$merged" > "$tmp" || { rm -f "$tmp" "$merged"; return 1; }
+      chmod 600 "$tmp"; mv "$tmp" "$(state_json "$p")"
+    done
+    rm -f "$merged"
+  else
+    die "python3 or jq is required for sync"
+  fi
+}
+
+claude_bin() {
+  if [ -n "${CCS_CLAUDE_BIN:-}" ]; then printf '%s' "$CCS_CLAUDE_BIN"; return; fi
+  command -v claude 2>/dev/null || die "claude not found on PATH (install Claude Code first)"
+}
+
+exec_claude() {  # name args...
+  local name="$1"; shift
+  local dir bin
+  if [ "${1:-}" != "auth" ] && [ -n "$(json_field "$(state_json "$name")" emailAddress)" ] && ! is_logged_in "$name"; then
+    die "'$name' is signed in under the wrong email; run ccs login $name --email $(head -n1 "$CCS_HOME/$name/.expected-email")"
+  fi
+  dir="$(profile_dir "$name")"
+  bin="$(claude_bin)"
+  if [ -n "${ANTHROPIC_API_KEY:-}" ] && [ -z "${CCS_ALLOW_API_KEY:-}" ]; then
+    warn "ANTHROPIC_API_KEY is set — Claude Code would bill the API key, not the subscription. Unsetting it for this run (set CCS_ALLOW_API_KEY=1 to keep)."
+    unset ANTHROPIC_API_KEY
+  fi
+  [ -n "$dir" ] && link_profile "$name" >/dev/null
+  if [ "${CCS_NO_AUTOSYNC:-0}" != "1" ]; then sync_all --quiet; fi
+  # Synced cloud skills/plugins are cached under the main account's identity.
+  # Reuse their local files without sharing its Claude OAuth login.
+  local plugin_path
+  if [ "$name" != "default" ] && [ -f "$CCS_HOME/.shared-plugin-dirs" ]; then
+    while IFS= read -r plugin_path; do
+      [ -d "$plugin_path" ] || continue
+      set -- "--plugin-dir=$plugin_path" "$@"
+    done < "$CCS_HOME/.shared-plugin-dirs"
+  fi
+  if [ -n "$dir" ]; then
+    CLAUDE_CONFIG_DIR="$dir" exec "$bin" "$@"
+  else
+    unset CLAUDE_CONFIG_DIR
+    exec "$bin" "$@"
+  fi
+}
+
+require_profile() {
+  [ -n "${1:-}" ] || die "missing profile name"
+  profile_exists "$1" || die "no such profile: $1 (see: ccs list)"
+}
+
+# --------------------------------------------------------------- commands ---
+cmd_list() {
+  local cur p mark
+  cur="$(active)"
+  for p in $(profiles); do
+    if [ "$p" = "$cur" ]; then mark="${G}*${N}"; else mark=" "; fi
+    printf '%s %s%-14s%s %s\n' "$mark" "$B" "$p" "$N" "$(account_label "$p")"
+  done
+  if command -v python3 >/dev/null 2>&1 && [ -f "$LIB_DIR/ccs_agents.py" ]; then
+    python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import ccs_agents
+for a in ccs_agents.inventory(): print("  %-14s %s" % (a["id"], a["email"] if a["status"] == "signedIn" else "not signed in"))' "$LIB_DIR" 2>/dev/null || true
+  fi
+  if [ -n "${CCS_PROFILE:-}" ]; then
+    printf '%s(this shell is pinned to "%s" via CCS_PROFILE)%s\n' "$D" "$CCS_PROFILE" "$N"
+  fi
+}
+
+cmd_add() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: ccs add <name>   (or codex:<name> / grok:<name>)"
+  if is_agent "$name"; then shift; agents add "$name" "$@"; return; fi
+  valid_name "$name" || die "invalid name '$name' (letters, digits, . _ - ; not 'default')"
+  [ -d "$CCS_HOME/$name" ] && die "profile '$name' already exists (log in again with: ccs login $name)"
+  link_profile "$name"
+  sync_all --quiet
+  info "${G}Created profile '$name'${N} at $CCS_HOME/$name"
+  info "Shared from $BASE_DIR: $SHARED_FILES $SHARED_DIRS"
+  shift
+  if [ "${1:-}" = "--no-login" ]; then return 0; fi
+  info ""
+  info "Signing in '$name' — a browser window will open. Use the account for this profile."
+  info "${D}(Extra flags go to 'claude auth login', e.g. ccs add $name --sso  or  --email you@co.com)${N}"
+  auth_login "$name" "$@"
+}
+
+auth_login() {  # name [claude auth login flags]
+  local name="$1" dir bin expected_email="" previous="" argument; shift
+  for argument in "$@"; do
+    if [ "$previous" = "--email" ]; then expected_email="$argument"; fi
+    previous="$argument"
+  done
+  if [ "$name" != "default" ] && [ -n "$expected_email" ]; then
+    printf '%s\n' "$expected_email" > "$CCS_HOME/$name/.expected-email"
+    chmod 600 "$CCS_HOME/$name/.expected-email"
+  fi
+  dir="$(profile_dir "$name")"; bin="$(claude_bin)"
+  if [ -n "$dir" ]; then
+    CLAUDE_CONFIG_DIR="$dir" "$bin" auth login "$@"
+  else
+    ( unset CLAUDE_CONFIG_DIR; "$bin" auth login "$@" )
+  fi
+  if [ -n "$expected_email" ] && [ "$(json_field "$(state_json "$name")" emailAddress)" != "$expected_email" ]; then
+    die "'$name' signed in with a different email; run ccs login $name --email $expected_email and choose that account in the browser"
+  fi
+  sync_all --quiet
+  printf '%s✓%s %s  %s\n' "$G" "$N" "$name" "$(account_label "$name")"
+}
+
+cmd_login() {
+  local name="${1:-}"
+  case "$name" in ""|-*) name="$(active)" ;; *) shift ;; esac
+  if is_agent "$name"; then agents login "$name" "$@"; return; fi
+  require_profile "$name"
+  auth_login "$name" "$@"
+}
+
+cmd_use() {
+  local name="${1:-}"
+  [ -n "$name" ] || { cmd_pick; return; }
+  if is_agent "$name"; then return 0; fi  # nothing global to switch for Codex/Grok
+  require_profile "$name"
+  if [ -n "$(json_field "$(state_json "$name")" emailAddress)" ] && ! is_logged_in "$name"; then
+    die "'$name' is signed in under the wrong email; log in to its expected alias first"
+  fi
+  link_profile "$name"
+  sync_all --quiet
+  set_active "$name"
+  printf '%s→%s %s%s%s  %s\n' "$G" "$N" "$B" "$name" "$N" "$(account_label "$name")"
+  if [ -n "${CCS_PROFILE:-}" ] && [ "$CCS_PROFILE" != "$name" ]; then
+    warn "this shell is pinned to '$CCS_PROFILE' via CCS_PROFILE; run 'ccs unpin' (or 'unset CCS_PROFILE') to follow the global choice"
+  fi
+}
+
+rotation() {  # profiles eligible for next/prev: logged in ones (all if none)
+  local p list=""
+  for p in $(profiles); do is_logged_in "$p" && list="$list $p"; done
+  [ -n "$list" ] || list="$(profiles | tr '\n' ' ')"
+  printf '%s' "$list"
+}
+
+cmd_step() {  # +1 / -1
+  local dir="$1" cur list arr i n idx
+  cur="$(active)"
+  list="$(rotation)"
+  # shellcheck disable=SC2206
+  arr=($list); n=${#arr[@]}
+  [ "$n" -gt 0 ] || die "no profiles"
+  idx=0
+  for ((i = 0; i < n; i++)); do [ "${arr[$i]}" = "$cur" ] && idx=$i; done
+  idx=$(( (idx + dir + n) % n ))
+  CCS_PROFILE="" cmd_use "${arr[$idx]}"
+}
+
+cmd_pick() {
+  local list choice p
+  list="$(profiles)"
+  if command -v fzf >/dev/null 2>&1 && [ -t 0 ]; then
+    choice="$(for p in $list; do printf '%s\t%s\n' "$p" "$(NO_COLOR=1 B= D= N= account_label "$p")"; done \
+      | fzf --height=~40% --reverse --prompt='claude account> ' --with-nth=1,2 --delimiter='\t' | cut -f1)" || return 0
+  else
+    local i=1 cur
+    cur="$(active)"
+    for p in $list; do
+      if [ "$p" = "$cur" ]; then printf ' %s%2d)%s %s*%s %-14s %s\n' "$C" "$i" "$N" "$G" "$N" "$p" "$(account_label "$p")" >&2
+      else printf ' %s%2d)%s   %-14s %s\n' "$C" "$i" "$N" "$p" "$(account_label "$p")" >&2; fi
+      i=$((i + 1))
+    done
+    printf 'Pick an account [1-%d]: ' $((i - 1)) >&2
+    read -r choice || return 0
+    case "$choice" in ''|*[!0-9]*) choice="$choice" ;; *) choice="$(printf '%s\n' $list | sed -n "${choice}p")" ;; esac
+  fi
+  [ -n "$choice" ] || return 0
+  cmd_use "$choice"
+}
+
+cmd_run() {
+  local name="${1:-}"
+  if is_agent "$name"; then shift; [ "${1:-}" = "--" ] && shift; exec python3 -I "$LIB_DIR/ccs_agents.py" run "$name" "$@"; fi
+  require_profile "$name"; shift
+  [ "${1:-}" = "--" ] && shift
+  exec_claude "$name" "$@"
+}
+
+cmd_remove() {
+  local name="${1:-}" ans
+  [ "$name" = "default" ] && die "can't remove the default profile"
+  is_agent "$name" && die "remove Codex/Grok accounts from the app (… menu → Remove Account), which keeps them restorable"
+  require_profile "$name"
+  printf 'Remove profile "%s" (%s)? Shared settings/history are kept. [y/N] ' "$name" "$(NO_COLOR=1 account_label "$name")" >&2
+  read -r ans
+  case "$ans" in y|Y|yes) ;; *) info "aborted"; return 0 ;; esac
+  # Log out first so the Keychain entry (macOS) is cleaned up too.
+  if is_logged_in "$name"; then
+    CLAUDE_CONFIG_DIR="$CCS_HOME/$name" "$(claude_bin)" auth logout >/dev/null 2>&1 || true
+  fi
+  rm -rf "${CCS_HOME:?}/$name"
+  [ "$(head -n1 "$ACTIVE_FILE" 2>/dev/null || true)" = "$name" ] && set_active default
+  info "removed '$name'"
+}
+
+cmd_rename() {
+  local old="${1:-}" new="${2:-}"
+  [ -n "$old" ] && [ -n "$new" ] || die "usage: ccs rename <old> <new>"
+  [ "$old" = "default" ] && die "can't rename the default profile"
+  require_profile "$old"
+  valid_name "$new" || die "invalid name '$new'"
+  [ -e "$CCS_HOME/$new" ] && die "'$new' already exists"
+  warn "renaming changes the config path; on macOS the saved login is tied to the path, so you'll need 'ccs login $new' afterwards"
+  mv "$CCS_HOME/$old" "$CCS_HOME/$new"
+  [ "$(head -n1 "$ACTIVE_FILE" 2>/dev/null || true)" = "$old" ] && set_active "$new"
+  info "renamed '$old' → '$new'"
+}
+
+cmd_sync() {
+  local p
+  for p in $(profiles); do
+    [ "$p" = "default" ] || link_profile "$p"
+  done
+  sync_all
+}
+
+cmd_doctor() {
+  local p dir item bad=0 bin
+  bin="$(command -v claude 2>/dev/null || true)"
+  printf 'ccs %s\n' "$CCS_VERSION"
+  printf 'claude binary : %s\n' "${bin:-${R}not found${N}}"
+  [ -n "$bin" ] && printf 'claude version: %s\n' "$("$bin" --version 2>/dev/null || echo '?')"
+  printf 'profiles dir  : %s\n' "$CCS_HOME"
+  printf 'shared from   : %s\n' "$BASE_DIR"
+  printf 'active        : %s\n' "$(active)"
+  [ -n "${ANTHROPIC_API_KEY:-}" ] && warn "ANTHROPIC_API_KEY is set in your environment (ccs unsets it when launching unless CCS_ALLOW_API_KEY=1)"
+  [ -n "${CLAUDE_CONFIG_DIR:-}" ] && warn "CLAUDE_CONFIG_DIR is exported in this shell ($CLAUDE_CONFIG_DIR); ccs overrides it per launch"
+  if [ "$(type -t claude 2>/dev/null || true)" != "function" ] && [ -z "${CCS_SHELL_INIT:-}" ]; then
+    warn "shell integration not loaded — add  eval \"\$(ccs init bash)\"  (or zsh) to your rc file so plain 'claude' uses the active account"
+  fi
+  for p in $(profiles); do
+    [ "$p" = "default" ] && continue
+    dir="$CCS_HOME/$p"
+    for item in $SHARED_DIRS $SHARED_FILES; do
+      if [ ! -L "$dir/$item" ]; then
+        warn "$p: $item is not linked (fix: ccs sync)"; bad=1
+      fi
+    done
+  done
+  [ "$bad" = 0 ] && printf '%sall profiles linked correctly%s\n' "$G" "$N"
+  return 0
+}
+
+cmd_init() {
+  local shell="${1:-bash}" self
+  self="$(command -v ccs 2>/dev/null || printf '%s' "$0")"
+  cat <<EOF
+# ccs shell integration (Claude Code account switcher)
+export CCS_SHELL_INIT=1
+claude() {
+  command ccs launch "\$@"
+}
+# Pin just this terminal to an account:  ccs pin <name>   /  ccs unpin
+ccs() {
+  case "\${1:-}" in
+    pin)
+      if [ -z "\${2:-}" ]; then echo "usage: ccs pin <name>" >&2; return 1; fi
+      command ccs exists "\$2" || return 1
+      export CCS_PROFILE="\$2"; command ccs current ;;
+    unpin) unset CCS_PROFILE; command ccs current ;;
+    *) command ccs "\$@" ;;
+  esac
+}
+EOF
+  case "$shell" in
+    zsh) cat <<'EOF'
+_ccs_complete() {
+  local -a cmds profs
+  cmds=(list use next prev add login run remove rename current pin unpin sync doctor help)
+  profs=(${(f)"$(command ccs names 2>/dev/null)"})
+  if (( CURRENT == 2 )); then compadd -- $cmds $profs; else compadd -- $profs; fi
+}
+(( $+functions[compdef] )) && compdef _ccs_complete ccs
+EOF
+    ;;
+    bash) cat <<'EOF'
+_ccs_complete() {
+  local cur="${COMP_WORDS[COMP_CWORD]}" words
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    words="list use next prev add login run remove rename current pin unpin sync doctor help $(command ccs names 2>/dev/null)"
+  else
+    words="$(command ccs names 2>/dev/null)"
+  fi
+  COMPREPLY=($(compgen -W "$words" -- "$cur"))
+}
+complete -F _ccs_complete ccs
+EOF
+    ;;
+    *) die "unsupported shell '$shell' (bash or zsh)" ;;
+  esac
+  : "$self"
+}
+
+cmd_help() {
+  cat <<EOF
+${B}ccs${N} — switch Claude Code between subscriptions (Pro/Max/Team/Enterprise)
+
+${B}Switching${N}
+  ccs                     interactive picker
+  ccs use <name>          make <name> the active account (all terminals)
+  ccs next | ccs prev     rotate to the next/previous logged-in account
+  ccs pin <name>          use <name> in this terminal only   (ccs unpin to undo)
+  ccs run <name> [args]   run claude once as <name> without switching
+  ccs run codex[:name]    run Codex on an account (grok[:name] for Grok)
+
+${B}Accounts${N}
+  ccs list                show accounts (* = active)
+  ccs add <name> [--sso]  create a profile and sign in to it
+  ccs add codex:<name>    add another Codex account (grok:<name> for Grok)
+  ccs login [name]        sign a profile in again (or to a different account)
+  ccs rename <old> <new>  rename a profile
+  ccs remove <name>       delete a profile (logs it out)
+
+${B}Maintenance${N}
+  ccs current             print active profile + account
+  ccs sync                share MCP configuration, trust, and MCP logins
+  ccs menu                clickable account chooser
+  ccs launch              start Claude with Ctrl+] account switching
+  ccs doctor              check setup
+  ccs init bash|zsh       print shell integration for your rc file
+
+After switching, just run ${B}claude${N} as usual. History is shared, so
+${B}claude --continue${N} picks up where the previous account left off.
+EOF
+}
+
+# ------------------------------------------------------------------ main ---
+main() {
+  local cmd="${1:-}"
+  [ $# -gt 0 ] && shift
+  case "$cmd" in
+    "")                 if [ -t 0 ]; then cmd_pick; else cmd_list; fi ;;
+    ls|list)            cmd_list ;;
+    use|switch|sw)      cmd_use "${1:-}" ;;
+    next|n)             cmd_step 1 ;;
+    prev|p)             cmd_step -1 ;;
+    pick)               cmd_pick ;;
+    add|new)            cmd_add "$@" ;;
+    login)              cmd_login "$@" ;;
+    accounts)           python3 -I "$LIB_DIR/ccs_accounts.py" "$@" ;;
+    run|exec)           cmd_run "$@" ;;
+    launch)             exec python3 -I "$LIB_DIR/ccs_terminal.py" "$@" ;;
+    menu)               name="$(python3 -I "$LIB_DIR/ccs_terminal.py" --choose)"; [ -z "$name" ] || cmd_use "$name" ;;
+    rm|remove|delete)   cmd_remove "${1:-}" ;;
+    mv|rename)          cmd_rename "$@" ;;
+    current|whoami)     p="$(active)"; printf '%s  %s\n' "$p" "$(account_label "$p")" ;;
+    path)               profile_dir "$(active)" ;;           # used by the shell wrapper
+    names)              profiles ;;                          # used by completion
+    exists)             require_profile "${1:-}" ;;
+    pin|unpin)          die "'ccs $cmd' needs the shell integration: eval \"\$(ccs init bash)\" in your rc file" ;;
+    sync)               cmd_sync ;;
+    doctor)             cmd_doctor ;;
+    init)               cmd_init "${1:-bash}" ;;
+    -v|--version|version) echo "ccs $CCS_VERSION" ;;
+    -h|--help|help)     cmd_help ;;
+    *)
+      # `ccs work` == `ccs use work`
+      if profile_exists "$cmd"; then cmd_use "$cmd"; else die "unknown command or profile: $cmd (see: ccs help)"; fi ;;
+  esac
+}
+
+main "$@"
